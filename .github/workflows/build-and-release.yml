@@ -44,6 +44,9 @@ jobs:
   android-app:
     name: Android app (Kotlin)
     runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /opt/android-sdk
+      ANDROID_SDK_ROOT: /opt/android-sdk
     steps:
       - uses: actions/checkout@v4
 
@@ -52,10 +55,15 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Install Android SDK tools and packages
+        run: |
+          sudo mkdir -p "$ANDROID_HOME/cmdline-tools"
+          sudo chown -R "$(id -u):$(id -g)" "$ANDROID_HOME"
+          curl -fsSL -o "$RUNNER_TEMP/cmdline-tools.zip" https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$ANDROID_HOME/cmdline-tools"
+          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Install Gradle 8.10.2
         run: |
@@ -65,7 +73,7 @@ jobs:
 
       - name: Unit tests and release build
         working-directory: android
-        run: gradle --no-daemon testDebugUnitTest assembleRelease
+        run: gradle --no-daemon -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" testDebugUnitTest assembleRelease
 
       - name: Collect APK
         run: cp android/app/build/outputs/apk/release/app-release.apk PocketPower.apk
