@@ -1,0 +1,10 @@
+# Local build output (release builds are attached to GitHub Releases)
+agent/dist/
+android/dist/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+*.iml
+.idea/
+.vscode/
