@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -19,7 +20,7 @@ import (
 
 const (
 	// Version is the agent version, shown in the tray and on the phone.
-	Version = "1.0.0"
+	Version = "1.1.0"
 
 	// HTTPPort is the TCP port of the small HTTP API.
 	HTTPPort = 47824
@@ -42,8 +43,15 @@ type App struct {
 	Name      string
 	Logf      func(format string, args ...any)
 
+	// DownloadDir holds files the laptop shares with the phone.
+	DownloadDir string
+	// UploadDir receives files sent from the phone.
+	UploadDir string
+	// Activity keeps the last 50 actions for the tray log.
+	Activity *ActivityLog
+
 	// Changes receives a value when the tray should refresh (new pairing code,
-	// a phone paired or unpaired, paused or resumed).
+	// a phone paired or unpaired, paused or resumed, a new action).
 	Changes chan struct{}
 
 	lastCode string
@@ -57,26 +65,60 @@ func NewApp() (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	power, clip := newPlatformParts()
+	power, clip, sys := newPlatformParts()
 	name := hostName()
+	dropDir, uploadDir := defaultDirs()
 	a := &App{
-		Store:     st,
-		Pairing:   auth.NewPairing(time.Now(), auth.PairCodeTTL),
-		Power:     power,
-		Clipboard: clip,
-		Name:      name,
-		Logf:      func(string, ...any) {},
-		Changes:   make(chan struct{}, 1),
+		Store:       st,
+		Pairing:     auth.NewPairing(time.Now(), auth.PairCodeTTL),
+		Power:       power,
+		Clipboard:   clip,
+		Name:        name,
+		Logf:        func(string, ...any) {},
+		DownloadDir: dropDir,
+		UploadDir:   uploadDir,
+		Activity:    &ActivityLog{},
+		Changes:     make(chan struct{}, 1),
 	}
 	a.Server = server.New(server.Config{
-		Power:     power,
-		Clipboard: clip,
-		Info:      a.Info,
-		Notify:    a.notify,
+		Power:        power,
+		Clipboard:    clip,
+		Stats:        sys,
+		Info:         a.Info,
+		Notify:       a.notify,
+		Log:          a.logAction,
+		RunCommand:   newCommandRunner(),
+		DownloadDir:  dropDir,
+		UploadDir:    uploadDir,
+		CancelWindow: 10 * time.Second,
 	}, st, a.Pairing)
 	code, _ := a.Pairing.Current(time.Now())
 	a.lastCode = code
 	return a, nil
+}
+
+// defaultDirs returns the two folders used for file sharing. By default both
+// are the user's Downloads\PocketPower folder. The state folder is the
+// fallback when there is no home folder.
+func defaultDirs() (shared, received string) {
+	stateDir := store.DefaultDir()
+	shared = filepath.Join(stateDir, "drop")
+	received = filepath.Join(stateDir, "files")
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		dl := filepath.Join(home, "Downloads", "PocketPower")
+		if dl != "" {
+			shared = dl
+			received = dl
+		}
+	}
+	_ = os.MkdirAll(shared, 0o700)
+	return shared, received
+}
+
+// logAction adds a line to the tray activity log and refreshes the tray.
+func (a *App) logAction(action, device string) {
+	a.Activity.Add(time.Now(), action, device)
+	a.notify()
 }
 
 func hostName() string {

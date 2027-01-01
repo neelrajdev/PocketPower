@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"syscall"
 	"time"
@@ -56,15 +57,40 @@ func run() {
 
 // Platform stubs for non-Windows development builds.
 
-func newPlatformParts() (server.Power, server.Clipboard) {
-	return devPower{}, devClipboard{}
+func newPlatformParts() (server.Power, server.Clipboard, server.StatsSource) {
+	return devPower{}, devClipboard{}, devStats{}
+}
+
+// newCommandRunner runs a custom command through the shell on Linux/macOS.
+func newCommandRunner() func(string) error {
+	return func(command string) error {
+		cmd := exec.Command("sh", "-c", command)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		go func() { _ = cmd.Wait() }()
+		return nil
+	}
 }
 
 type devPower struct{}
 
-func (devPower) Sleep() error    { return errors.New("sleep is only implemented on Windows") }
-func (devPower) Shutdown() error { return errors.New("shut down is only implemented on Windows") }
-func (devPower) Restart() error  { return errors.New("restart is only implemented on Windows") }
+var errOnlyWindows = errors.New("this action is only implemented on Windows")
+
+func (devPower) Sleep() error          { return errOnlyWindows }
+func (devPower) Shutdown() error       { return errOnlyWindows }
+func (devPower) Restart() error        { return errOnlyWindows }
+func (devPower) Lock() error           { return errOnlyWindows }
+func (devPower) Mute() error           { return errOnlyWindows }
+func (devPower) MediaKey(string) error { return errOnlyWindows }
+func (devPower) Beep() error           { return errOnlyWindows }
+
+type devStats struct{}
+
+func (devStats) Stats() server.Stats {
+	return server.Stats{BatteryPercent: -1}
+}
 
 type devClipboard struct{}
 

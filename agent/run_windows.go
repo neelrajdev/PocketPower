@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"runtime/debug"
 	"time"
 	"unsafe"
@@ -127,6 +128,22 @@ func (u *trayUI) rebuild() {
 
 	systray.AddSeparator()
 
+	u.addCustomMenu()
+	u.addFilesMenu()
+
+	ping := systray.AddMenuItem("Copy ping key for scripts", "Copy the key that curl needs for POST /v1/ping")
+	u.onClick(ping, func() {
+		if err := u.app.Clipboard.SetText(u.app.Store.ScriptKey()); err != nil {
+			messageBox("PocketPower", "Cannot copy the ping key.\n\n"+err.Error())
+			return
+		}
+		messageBoxInfo("PocketPower", "Ping key copied to the clipboard.\n\nUse it with:\ncurl -X POST http://127.0.0.1:47824/v1/ping -H \"X-PP-Script-Key: KEY\" -d \"Build finished\"")
+	})
+
+	u.addActivityMenu()
+
+	systray.AddSeparator()
+
 	auto := systray.AddMenuItemCheckbox("Start with Windows", "Run PocketPower when you sign in", autostartEnabled())
 	u.onClick(auto, func() {
 		want := !auto.Checked()
@@ -151,6 +168,103 @@ func (u *trayUI) rebuild() {
 	})
 }
 
+// addCustomMenu shows the custom buttons and the commands.json editor.
+func (u *trayUI) addCustomMenu() {
+	cmds := u.app.Store.Commands()
+	parent := systray.AddMenuItem(fmt.Sprintf("Custom commands: %d", len(cmds)),
+		"Buttons shown on the phone. Commands run hidden on this laptop.")
+	edit := parent.AddSubMenuItem("Add or edit commands… (opens Notepad)",
+		"Edit commands.json, then save and close Notepad")
+	u.onClick(edit, func() {
+		if err := u.app.EditCommands(); err != nil {
+			messageBox("PocketPower", "Cannot open the commands file.\n\n"+err.Error())
+			return
+		}
+		u.app.notify()
+	})
+	reload := parent.AddSubMenuItem("Reload commands file", "Read commands.json again")
+	u.onClick(reload, func() {
+		if err := u.app.Store.ReloadCommands(); err != nil {
+			messageBox("PocketPower", "Cannot read the commands file.\n\n"+err.Error())
+			return
+		}
+		u.app.notify()
+	})
+	for _, c := range cmds {
+		id := c.ID
+		remove := parent.AddSubMenuItem("Remove  "+c.Name, c.Command)
+		u.onClick(remove, func() {
+			u.app.Store.RemoveCommand(id)
+			u.app.notify()
+		})
+	}
+}
+
+// addFilesMenu opens the two file folders used for file sharing.
+func (u *trayUI) addFilesMenu() {
+	parent := systray.AddMenuItem("Files", "File sharing folders")
+	shared := parent.AddSubMenuItem("Open shared folder (files for phone)",
+		"Put files here to see them on the phone: "+u.app.DownloadDir)
+	u.onClick(shared, func() {
+		_ = openFolder(u.app.DownloadDir)
+	})
+	received := parent.AddSubMenuItem("Open folder of phone files",
+		"Files sent from the phone are saved here: "+u.app.UploadDir)
+	u.onClick(received, func() {
+		_ = openFolder(u.app.UploadDir)
+	})
+}
+
+// addActivityMenu shows the last entries of the activity log.
+func (u *trayUI) addActivityMenu() {
+	entries := u.app.Activity.Entries()
+	parent := systray.AddMenuItem(fmt.Sprintf("Activity log: %d", len(entries)),
+		"The last 50 actions sent from paired phones")
+	if len(entries) == 0 {
+		empty := parent.AddSubMenuItem("No activity yet", "")
+		empty.Disable()
+		return
+	}
+	limit := len(entries)
+	if limit > 12 {
+		limit = 12
+	}
+	for i := 0; i < limit; i++ {
+		item := parent.AddSubMenuItem(entries[i].Line(), "")
+		item.Disable()
+	}
+}
+
+// EditCommands opens commands.json in Notepad and reloads it when the editor
+// closes.
+func (a *App) EditCommands() error {
+	path := a.Store.CommandsPath()
+	if err := a.Store.ReloadCommands(); err != nil {
+		return err
+	}
+	cmd := exec.Command("notepad.exe", path)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+		if err := a.Store.ReloadCommands(); err == nil {
+			a.notify()
+		}
+	}()
+	return nil
+}
+
+// openFolder opens a folder in Explorer.
+func openFolder(path string) error {
+	cmd := exec.Command("explorer.exe", path)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
 func humanLeft(d time.Duration) string {
 	if d >= time.Minute {
 		m := int(d / time.Minute)
@@ -167,8 +281,16 @@ func humanLeft(d time.Duration) string {
 }
 
 func messageBox(title, text string) {
+	messageBoxFlags(title, text, 0x10) // MB_ICONERROR
+}
+
+func messageBoxInfo(title, text string) {
+	messageBoxFlags(title, text, 0x40) // MB_ICONINFORMATION
+}
+
+func messageBoxFlags(title, text string, flags uintptr) {
 	t, _ := windows.UTF16PtrFromString(title)
 	m, _ := windows.UTF16PtrFromString(text)
 	proc := windows.NewLazySystemDLL("user32.dll").NewProc("MessageBoxW")
-	_, _, _ = proc.Call(0, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(t)), 0x10) // MB_ICONERROR
+	_, _, _ = proc.Call(0, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(t)), flags)
 }
