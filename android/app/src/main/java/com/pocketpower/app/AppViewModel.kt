@@ -1,13 +1,19 @@
 package com.pocketpower.app
 
 import android.app.Application
+import android.content.ContentValues
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.SystemClock
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pocketpower.app.data.BeaconListener
+import com.pocketpower.app.data.CommandInfo
 import com.pocketpower.app.data.Creds
 import com.pocketpower.app.data.Discovered
 import com.pocketpower.app.data.Errors
@@ -15,6 +21,9 @@ import com.pocketpower.app.data.PairingStore
 import com.pocketpower.app.data.PocketPowerClient
 import com.pocketpower.app.data.PpException
 import com.pocketpower.app.data.Protocol
+import com.pocketpower.app.data.RemoteFile
+import com.pocketpower.app.data.StatsInfo
+import com.pocketpower.app.data.StatusResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
@@ -30,6 +39,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.SecureRandom
 
 enum class Screen { HOME, PAIR }
 enum class Path { WIFI, HOTSPOT, TAILSCALE }
@@ -58,11 +72,22 @@ data class UiState(
     val pairError: String? = null,
     // Daily use.
     val clipboardInput: String = "",
+    // New in 1.1.0.
+    val pendingAction: String? = null,
+    val pendingSeconds: Int = 0,
+    val sleepTimerMinutes: Int = 0,
+    val sleepTimerSeconds: Int = 0,
+    val stats: StatsInfo? = null,
+    val commands: List<CommandInfo> = emptyList(),
+    val files: List<RemoteFile> = emptyList(),
+    val filesLoaded: Boolean = false,
+    val transfer: String? = null,
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val store = PairingStore(app)
     private val client = PocketPowerClient()
+    private val notifier = PocketPowerNotifier(app)
     private val _state = MutableStateFlow(initialState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
@@ -72,9 +97,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     )
     private val listener = BeaconListener(app) { beacons.tryEmit(it) }
     private var lastFailure: String? = null
+    private var pendingShare: String? = null
 
     private sealed interface StatusOutcome {
-        data class Ok(val name: String, val paused: Boolean) : StatusOutcome
+        data class Ok(val status: StatusResult) : StatusOutcome
         data class Denied(val message: String) : StatusOutcome
         data class Failed(val message: String) : StatusOutcome
     }
@@ -83,7 +109,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val host: String,
         val port: Int,
         val path: Path,
-        val status: StatusOutcome.Ok,
+        val status: StatusResult,
         val tailscale: String,
     )
 
@@ -104,6 +130,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             beacons.collect { d -> onBeaconForPairing(d) }
         }
         viewModelScope.launch { connectionLoop() }
+        viewModelScope.launch { countdownLoop() }
     }
 
     // ---------------------------------------------------------------- inputs
@@ -190,6 +217,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun forgetLaptop() {
         store.forget()
         lastFailure = null
+        pendingShare = null
         _state.update {
             UiState(
                 screen = Screen.PAIR,
@@ -215,8 +243,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val c = creds() ?: return StatusOutcome.Denied(Errors.NOT_PAIRED)
         return withContext(Dispatchers.IO) {
             try {
-                val r = client.status(c, host, port)
-                StatusOutcome.Ok(r.name, r.paused)
+                StatusOutcome.Ok(client.status(c, host, port))
             } catch (e: PpException) {
                 if (e.code == "network") StatusOutcome.Failed(Errors.OFFLINE_LOCAL)
                 else StatusOutcome.Denied(e.userMessage)
@@ -237,7 +264,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             when (val o = checkStatus(d.host, d.beacon.port)) {
                 is StatusOutcome.Ok -> {
                     if (d.beacon.tailscale.isNotBlank()) store.tailscaleHost = d.beacon.tailscale
-                    return Connection(d.host, d.beacon.port, localPath(), o, d.beacon.tailscale)
+                    return Connection(d.host, d.beacon.port, localPath(), o.status, d.beacon.tailscale)
                 }
                 is StatusOutcome.Failed -> lastFailure = o.message
                 is StatusOutcome.Denied -> {
@@ -255,7 +282,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return null
         }
         return when (val o = checkStatus(ts, Protocol.HTTP_PORT)) {
-            is StatusOutcome.Ok -> Connection(ts, Protocol.HTTP_PORT, Path.TAILSCALE, o, ts)
+            is StatusOutcome.Ok -> Connection(ts, Protocol.HTTP_PORT, Path.TAILSCALE, o.status, ts)
             is StatusOutcome.Failed -> {
                 lastFailure = Errors.OFFLINE_TAILSCALE
                 null
@@ -280,6 +307,70 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 laptopName = c.status.name.ifBlank { s.laptopName },
                 error = null,
             )
+        }
+        applyStatus(c.status)
+    }
+
+    /** Copies the laptop numbers and lists from a status answer into the UI. */
+    private fun applyStatus(r: StatusResult) {
+        _state.update { s ->
+            s.copy(
+                paused = r.paused,
+                laptopName = r.name.ifBlank { s.laptopName },
+                stats = r.stats ?: s.stats,
+                commands = r.commands,
+                pendingAction = r.pending?.action,
+                pendingSeconds = r.pending?.secondsLeft ?: 0,
+                sleepTimerMinutes = r.sleepTimer?.minutes ?: 0,
+                sleepTimerSeconds = r.sleepTimer?.secondsLeft ?: 0,
+            )
+        }
+        maybeNotifyPing(r)
+        flushPendingShare()
+    }
+
+    private fun maybeNotifyPing(r: StatusResult) {
+        val ping = r.ping ?: return
+        if (ping.id <= store.lastPingId) return
+        store.lastPingId = ping.id
+        val title = "Ping from ${_state.value.laptopName}"
+        notifier.notifyPing(0, title, ping.text)
+        _state.update { it.copy(notice = "Ping: ${ping.text}") }
+    }
+
+    private fun flushPendingShare() {
+        val shared = pendingShare ?: return
+        val s = _state.value
+        val host = s.host ?: return
+        val c = creds() ?: return
+        if (s.conn != Conn.CONNECTED) return
+        pendingShare = null
+        viewModelScope.launch {
+            _state.update { it.copy(busy = "share", error = null) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching { client.clipboard(c, host, s.port, shared) }
+            }
+            result.onSuccess {
+                _state.update {
+                    it.copy(busy = null, notice = "Shared text copied to the laptop clipboard. Press Ctrl+V on the laptop.")
+                }
+            }.onFailure { e ->
+                val msg = (e as? PpException)?.userMessage ?: Errors.OFFLINE_LOCAL
+                _state.update { it.copy(busy = null, error = msg) }
+            }
+        }
+    }
+
+    /** Called when another app shares text with PocketPower. */
+    fun shareText(text: String) {
+        val clean = text.trim().take(8000)
+        if (clean.isEmpty()) return
+        pendingShare = clean
+        val s = _state.value
+        if (s.paired && s.conn == Conn.CONNECTED) {
+            flushPendingShare()
+        } else {
+            _state.update { it.copy(notice = "Text received from the share sheet. It goes to the laptop clipboard when the laptop connects.") }
         }
     }
 
@@ -316,7 +407,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (beacon != null && now.path == Path.TAILSCALE) {
                 val o = checkStatus(beacon.host, beacon.beacon.port)
                 if (o is StatusOutcome.Ok) {
-                    applyConnected(Connection(beacon.host, beacon.beacon.port, localPath(), o, beacon.beacon.tailscale))
+                    applyConnected(Connection(beacon.host, beacon.beacon.port, localPath(), o.status, beacon.beacon.tailscale))
                     continue
                 }
             }
@@ -327,11 +418,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update {
                     it.copy(
                         conn = Conn.CONNECTED,
-                        paused = r.paused,
                         laptopName = r.name.ifBlank { it.laptopName },
                         error = null,
                     )
                 }
+                applyStatus(r)
             }.onFailure { e ->
                 val msg = (e as? PpException)?.userMessage ?: Errors.OFFLINE_LOCAL
                 lastFailure = msg
@@ -341,33 +432,190 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Ticks the cancel countdown and the sleep timer once a second. */
+    private suspend fun countdownLoop() {
+        while (currentCoroutineContext().isActive) {
+            delay(1000)
+            _state.update { s ->
+                var next = s
+                if (next.pendingAction != null && next.pendingSeconds > 0) {
+                    val left = next.pendingSeconds - 1
+                    next = if (left <= 0) next.copy(pendingAction = null, pendingSeconds = 0)
+                    else next.copy(pendingSeconds = left)
+                }
+                if (next.sleepTimerMinutes > 0 && next.sleepTimerSeconds > 0) {
+                    val left = next.sleepTimerSeconds - 1
+                    next = if (left <= 0) next.copy(sleepTimerMinutes = 0, sleepTimerSeconds = 0)
+                    else next.copy(sleepTimerSeconds = left)
+                }
+                next
+            }
+        }
+    }
+
     // -------------------------------------------------------------- actions
+
+    private fun requireOnline(): Triple<Creds, String, Int>? {
+        val s = _state.value
+        val host = s.host
+        if (!s.paired || s.conn != Conn.CONNECTED || host == null) {
+            _state.update { it.copy(error = Errors.OFFLINE_LOCAL, notice = null) }
+            return null
+        }
+        val c = creds() ?: return null
+        return Triple(c, host, s.port)
+    }
 
     fun sendCommand(action: String) {
         val s = _state.value
         if (s.busy != null || !s.paired) return
-        val host = s.host
-        if (s.conn != Conn.CONNECTED || host == null) {
-            _state.update { it.copy(error = Errors.OFFLINE_LOCAL, notice = null) }
+        if (action == Protocol.ACTION_CANCEL) {
+            cancelPending()
             return
         }
+        val online = requireOnline() ?: return
         if (s.paused) {
             _state.update { it.copy(error = Errors.forCode("paused"), notice = null) }
             return
         }
-        val c = creds() ?: return
+        val (c, host, port) = online
         viewModelScope.launch {
             _state.update { it.copy(busy = action, error = null, notice = null) }
             val result = withContext(Dispatchers.IO) {
-                runCatching { client.command(c, host, s.port, action) }
+                runCatching { client.command(c, host, port, action) }
             }
             result.onSuccess {
                 val notice = when (action) {
                     Protocol.ACTION_SLEEP -> "Sleep command sent. The laptop is going to sleep."
-                    Protocol.ACTION_RESTART -> "Restart command sent. The laptop is restarting."
-                    else -> "Shut down command sent. The laptop is turning off."
+                    Protocol.ACTION_RESTART -> "Restart in ${CANCEL_SECONDS} seconds. Tap Cancel to stop it."
+                    Protocol.ACTION_SHUTDOWN -> "Shut down in ${CANCEL_SECONDS} seconds. Tap Cancel to stop it."
+                    Protocol.ACTION_LOCK -> "Lock command sent."
+                    Protocol.ACTION_LOCK_MUTE -> "Lock and mute sent."
+                    Protocol.ACTION_MUTE -> "Mute sent."
+                    Protocol.ACTION_PLAY_PAUSE -> "Play/pause sent."
+                    Protocol.ACTION_NEXT -> "Next track sent."
+                    Protocol.ACTION_VOLUME_UP -> "Volume up sent."
+                    Protocol.ACTION_VOLUME_DOWN -> "Volume down sent."
+                    Protocol.ACTION_FIND -> "The laptop is beeping."
+                    else -> "Command sent."
                 }
-                _state.update { it.copy(busy = null, notice = notice) }
+                _state.update { st ->
+                    if (action == Protocol.ACTION_SHUTDOWN || action == Protocol.ACTION_RESTART) {
+                        st.copy(
+                            busy = null,
+                            notice = notice,
+                            pendingAction = action,
+                            pendingSeconds = CANCEL_SECONDS,
+                        )
+                    } else {
+                        st.copy(busy = null, notice = notice)
+                    }
+                }
+            }.onFailure { e ->
+                val msg = (e as? PpException)?.userMessage ?: Errors.OFFLINE_LOCAL
+                _state.update { it.copy(busy = null, error = msg) }
+            }
+        }
+    }
+
+    fun cancelPending() {
+        val s = _state.value
+        if (s.busy != null) return
+        val online = requireOnline() ?: return
+        val (c, host, port) = online
+        viewModelScope.launch {
+            _state.update { it.copy(busy = Protocol.ACTION_CANCEL, error = null, notice = null) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching { client.cancel(c, host, port, Protocol.ACTION_CANCEL) }
+            }
+            result.onSuccess { r ->
+                _state.update {
+                    it.copy(
+                        busy = null,
+                        pendingAction = null,
+                        pendingSeconds = 0,
+                        notice = if (r.cancelled) "Stopped. The laptop stays on." else "Nothing to cancel.",
+                    )
+                }
+            }.onFailure { e ->
+                val msg = (e as? PpException)?.userMessage ?: Errors.OFFLINE_LOCAL
+                _state.update { it.copy(busy = null, error = msg) }
+            }
+        }
+    }
+
+    fun sleepIn(minutes: Int) {
+        val s = _state.value
+        if (s.busy != null) return
+        val online = requireOnline() ?: return
+        if (s.paused) {
+            _state.update { it.copy(error = Errors.forCode("paused"), notice = null) }
+            return
+        }
+        val (c, host, port) = online
+        viewModelScope.launch {
+            _state.update { it.copy(busy = Protocol.ACTION_SLEEP_IN, error = null, notice = null) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching { client.command(c, host, port, Protocol.ACTION_SLEEP_IN, minutes = minutes) }
+            }
+            result.onSuccess {
+                _state.update {
+                    it.copy(
+                        busy = null,
+                        sleepTimerMinutes = minutes,
+                        sleepTimerSeconds = minutes * 60,
+                        notice = "Sleep timer set for $minutes minutes.",
+                    )
+                }
+            }.onFailure { e ->
+                val msg = (e as? PpException)?.userMessage ?: Errors.OFFLINE_LOCAL
+                _state.update { it.copy(busy = null, error = msg) }
+            }
+        }
+    }
+
+    fun cancelSleepTimer() {
+        val s = _state.value
+        if (s.busy != null) return
+        val online = requireOnline() ?: return
+        val (c, host, port) = online
+        viewModelScope.launch {
+            _state.update { it.copy(busy = Protocol.ACTION_SLEEP_IN_CANCEL, error = null, notice = null) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching { client.cancel(c, host, port, Protocol.ACTION_SLEEP_IN_CANCEL) }
+            }
+            result.onSuccess { r ->
+                _state.update {
+                    it.copy(
+                        busy = null,
+                        sleepTimerMinutes = 0,
+                        sleepTimerSeconds = 0,
+                        notice = if (r.cancelled) "Sleep timer cancelled." else "No sleep timer was set.",
+                    )
+                }
+            }.onFailure { e ->
+                val msg = (e as? PpException)?.userMessage ?: Errors.OFFLINE_LOCAL
+                _state.update { it.copy(busy = null, error = msg) }
+            }
+        }
+    }
+
+    fun runCustom(cmd: CommandInfo) {
+        val s = _state.value
+        if (s.busy != null) return
+        val online = requireOnline() ?: return
+        if (s.paused) {
+            _state.update { it.copy(error = Errors.forCode("paused"), notice = null) }
+            return
+        }
+        val (c, host, port) = online
+        viewModelScope.launch {
+            _state.update { it.copy(busy = "custom", error = null, notice = null) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching { client.command(c, host, port, Protocol.ACTION_CUSTOM, id = cmd.id) }
+            }
+            result.onSuccess {
+                _state.update { it.copy(busy = null, notice = "Ran \"${cmd.name}\" on the laptop.") }
             }.onFailure { e ->
                 val msg = (e as? PpException)?.userMessage ?: Errors.OFFLINE_LOCAL
                 _state.update { it.copy(busy = null, error = msg) }
@@ -383,20 +631,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(error = "Type some text first.") }
             return
         }
-        val host = s.host
-        if (!s.paired || s.conn != Conn.CONNECTED || host == null) {
-            _state.update { it.copy(error = Errors.OFFLINE_LOCAL, notice = null) }
-            return
-        }
+        val online = requireOnline() ?: return
         if (s.paused) {
             _state.update { it.copy(error = Errors.forCode("paused"), notice = null) }
             return
         }
-        val c = creds() ?: return
+        val (c, host, port) = online
         viewModelScope.launch {
             _state.update { it.copy(busy = "clipboard", error = null, notice = null) }
             val result = withContext(Dispatchers.IO) {
-                runCatching { client.clipboard(c, host, s.port, text) }
+                runCatching { client.clipboard(c, host, port, text) }
             }
             result.onSuccess {
                 _state.update {
@@ -409,9 +653,229 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---------------------------------------------------------------- files
+
+    fun refreshFiles() {
+        val s = _state.value
+        if (s.busy != null) return
+        val online = requireOnline() ?: return
+        val (c, host, port) = online
+        viewModelScope.launch {
+            _state.update { it.copy(busy = "files", error = null) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching { client.listFiles(c, host, port) }
+            }
+            result.onSuccess { files ->
+                _state.update { it.copy(busy = null, files = files, filesLoaded = true) }
+            }.onFailure { e ->
+                val msg = (e as? PpException)?.userMessage ?: Errors.OFFLINE_LOCAL
+                _state.update { it.copy(busy = null, error = msg) }
+            }
+        }
+    }
+
+    /** Sends a picked file to the laptop in 128 KB chunks. */
+    fun upload(uri: Uri) {
+        val s = _state.value
+        if (s.busy != null) return
+        val online = requireOnline() ?: return
+        if (s.paused) {
+            _state.update { it.copy(error = Errors.forCode("paused"), notice = null) }
+            return
+        }
+        val (c, host, port) = online
+        val app = getApplication<Application>()
+        val resolver = app.contentResolver
+        val name = displayName(uri)
+        viewModelScope.launch {
+            _state.update { it.copy(busy = "upload", transfer = "Sending $name…", error = null, notice = null) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val input = resolver.openInputStream(uri) ?: throw PpException("file_failed", Errors.forCode("file_failed"))
+                    input.use { uploadStream(c, host, port, it, name) }
+                }
+            }
+            result.onSuccess { savedName ->
+                _state.update {
+                    it.copy(
+                        busy = null,
+                        transfer = null,
+                        notice = "Sent \"$savedName\" to the laptop's Downloads\\PocketPower folder.",
+                    )
+                }
+            }.onFailure { e ->
+                val msg = (e as? PpException)?.userMessage ?: Errors.OFFLINE_LOCAL
+                _state.update { it.copy(busy = null, transfer = null, error = msg) }
+            }
+        }
+    }
+
+    private fun uploadStream(c: Creds, host: String, port: Int, input: InputStream, name: String): String {
+        val fileId = randomFileId()
+        val buf = ByteArray(Protocol.UPLOAD_CHUNK)
+        var offset = 0L
+        var carry = -1
+        var sendEmpty = true
+        var savedName = name
+        while (true) {
+            var n = 0
+            if (carry >= 0) {
+                buf[0] = carry.toByte()
+                n = 1
+                carry = -1
+            }
+            var eof = false
+            while (n < buf.size) {
+                val r = input.read(buf, n, buf.size - n)
+                if (r < 0) {
+                    eof = true
+                    break
+                }
+                n += r
+            }
+            if (n == 0) {
+                if (sendEmpty) {
+                    // Empty file: one empty final chunk creates it on the laptop.
+                    val reply = client.uploadChunk(c, host, port, fileId, name, 0, ByteArray(0), true)
+                    savedName = reply.optString("name", name)
+                }
+                break
+            }
+            sendEmpty = false
+            var final = eof
+            if (!eof) {
+                val next = input.read()
+                if (next < 0) final = true else carry = next
+            }
+            val chunk = if (n == buf.size) buf else buf.copyOf(n)
+            val reply = client.uploadChunk(c, host, port, fileId, name, offset, chunk, final)
+            offset += n
+            if (offset > Protocol.MAX_FILE_SIZE) throw PpException("too_large", Errors.forCode("too_large"))
+            if (final) {
+                savedName = reply.optString("name", name)
+                break
+            }
+            _state.update { it.copy(transfer = "Sending $name… ${offset / 1024} KB") }
+        }
+        return savedName
+    }
+
+    /** Downloads one file from the laptop's shared folder to the phone's Downloads. */
+    fun download(file: RemoteFile) {
+        val s = _state.value
+        if (s.busy != null) return
+        val online = requireOnline() ?: return
+        val (c, host, port) = online
+        viewModelScope.launch {
+            _state.update { it.copy(busy = "download", transfer = "Receiving ${file.name}…", error = null, notice = null) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val sink = openSink(file.name)
+                    try {
+                        var offset = 0L
+                        while (true) {
+                            val chunk = client.downloadChunk(c, host, port, file.name, offset)
+                            if (chunk.bytes.isEmpty()) break
+                            sink.stream.write(chunk.bytes)
+                            offset += chunk.bytes.size
+                            if (offset >= chunk.total) break
+                            _state.update { it.copy(transfer = "Receiving ${file.name}… ${offset / 1024} KB") }
+                        }
+                        sink.stream.flush()
+                    } finally {
+                        sink.close()
+                    }
+                    sink.location
+                }
+            }
+            result.onSuccess { where ->
+                _state.update {
+                    it.copy(busy = null, transfer = null, notice = "Saved \"${file.name}\" to $where.")
+                }
+            }.onFailure { e ->
+                val msg = (e as? PpException)?.userMessage ?: Errors.OFFLINE_LOCAL
+                _state.update { it.copy(busy = null, transfer = null, error = msg) }
+            }
+        }
+    }
+
+    private inner class Sink(val stream: OutputStream, val location: String, private val onClose: () -> Unit) {
+        fun close() {
+            try {
+                stream.close()
+            } finally {
+                onClose()
+            }
+        }
+    }
+
+    /**
+     * Opens the place where a received file is saved: Downloads/PocketPower
+     * through MediaStore on Android 10+, and the app's Downloads folder on
+     * Android 8 and 9 (no extra permission needed).
+     */
+    private fun openSink(name: String): Sink {
+        val app = getApplication<Application>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = app.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/PocketPower")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw PpException("file_failed", "The phone could not create the file in Downloads.")
+            val out = resolver.openOutputStream(uri)
+            if (out == null) {
+                resolver.delete(uri, null, null)
+                throw PpException("file_failed", "The phone could not create the file in Downloads.")
+            }
+            return Sink(out, "Downloads/PocketPower/$name") {
+                val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                try {
+                    resolver.update(uri, done, null, null)
+                } catch (e: Exception) {
+                    // The file is already written; ignore a failed status update.
+                }
+            }
+        }
+        val base = app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: app.filesDir
+        val dir = File(base, "PocketPower")
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw PpException("file_failed", "The phone could not create the download folder.")
+        }
+        val file = File(dir, name)
+        return Sink(FileOutputStream(file), "PocketPower/$name in the app's Downloads folder") {}
+    }
+
+    private fun displayName(uri: Uri): String {
+        val resolver = getApplication<Application>().contentResolver
+        var name = ""
+        try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) name = c.getString(idx) ?: ""
+                }
+            }
+        } catch (e: Exception) {
+            name = ""
+        }
+        name = name.trim().ifEmpty { "file" }
+        return name.take(100)
+    }
+
+    private fun randomFileId(): String {
+        val raw = ByteArray(8)
+        SecureRandom().nextBytes(raw)
+        return Protocol.hex(raw)
+    }
+
     companion object {
         private const val LOCAL_WAIT_MS = 4000L
         private const val POLL_MS = 4000L
         private const val RETRY_MS = 2500L
+        private const val CANCEL_SECONDS = 10
     }
 }
