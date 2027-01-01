@@ -92,6 +92,7 @@ def main():
     ap.add_argument("--udp-host", default="127.0.0.1", help="where to send the probe")
     ap.add_argument("--udp-port", type=int, default=47823)
     ap.add_argument("--no-power", action="store_true", help="do not send a real power action")
+    ap.add_argument("--ping-key", default="", help="local script key (tray: Copy ping key) for the ping test")
     args = ap.parse_args()
 
     ok = True
@@ -138,6 +139,57 @@ def main():
 
     status, data = phone.request("POST", "/v1/command", {"action": "wake"})
     ok &= check(status == 400 and data.get("error") == "bad_action", "unknown action refused", (status, data))
+
+    # 1.1.0 additions that never touch the real power state.
+    status, st = phone.request("GET", "/v1/status")
+    ok &= check(status == 200 and isinstance(st.get("commands"), list), "status has commands list", st.get("commands"))
+    ok &= check("stats" in st, "status has laptop numbers (battery/CPU/disk)", st.get("stats"))
+
+    status, data = phone.request("POST", "/v1/command", {"action": "sleep_in", "minutes": 5})
+    ok &= check(status == 400 and data.get("error") == "bad_minutes", "bad sleep timer refused", (status, data))
+    status, data = phone.request("POST", "/v1/command", {"action": "sleep_in", "minutes": 15})
+    ok &= check(status == 200 and data.get("minutes") == 15, "sleep timer 15 min accepted (signed)", data)
+    status, st = phone.request("GET", "/v1/status")
+    ok &= check(status == 200 and isinstance(st.get("sleep_timer"), dict), "sleep timer shown in status", st.get("sleep_timer"))
+    status, data = phone.request("POST", "/v1/command", {"action": "sleep_in_cancel"})
+    ok &= check(status == 200 and data.get("cancelled") is True, "sleep timer cancelled", data)
+
+    # Shutdown waits 10 seconds; cancel it at once so nothing happens.
+    status, data = phone.request("POST", "/v1/command", {"action": "shutdown"})
+    ok &= check(status == 200 and data.get("cancel_seconds", 0) >= 1, "shutdown waits in cancel window", data)
+    status, st = phone.request("GET", "/v1/status")
+    ok &= check(isinstance(st.get("pending"), dict), "pending shutdown shown in status", st.get("pending"))
+    status, data = phone.request("POST", "/v1/command", {"action": "cancel"})
+    ok &= check(status == 200 and data.get("cancelled") is True, "shutdown cancelled before it runs", data)
+
+    status, data = phone.request("POST", "/v1/command", {"action": "custom", "id": "deadbeefdeadbeef"})
+    ok &= check(status == 404 and data.get("error") == "unknown_command", "unknown custom button refused", (status, data))
+
+    if args.ping_key:
+        import http.client
+        conn = http.client.HTTPConnection(args.host, args.port, timeout=5)
+        conn.request("POST", "/v1/ping", body=b"smoke test ping", headers={"X-PP-Script-Key": args.ping_key})
+        resp = conn.getresponse()
+        payload = json.loads(resp.read().decode() or "{}")
+        conn.close()
+        ok &= check(resp.status == 200 and payload.get("ok") is True, "POST /v1/ping with script key", payload)
+        status, st = phone.request("GET", "/v1/status")
+        ping = st.get("ping") or {}
+        ok &= check(status == 200 and ping.get("text") == "smoke test ping", "ping shown in status for the phone", ping)
+        conn = http.client.HTTPConnection(args.host, args.port, timeout=5)
+        conn.request("POST", "/v1/ping", body=b"no key")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        ok &= check(resp.status == 401, "ping without key refused", resp.status)
+    else:
+        print("SKIP  ping test (pass --ping-key KEY from the tray)")
+
+    if args.no_power:
+        # Safe on the headless dev build: these actions only fail on Linux.
+        for action in ("lock", "lock_mute", "mute", "play_pause", "next", "volume_up", "volume_down", "find"):
+            status, data = phone.request("POST", "/v1/command", {"action": action})
+            ok &= check(status == 200 and data.get("action") == action, "POST /v1/command " + action + " (signed)", data)
 
     if not args.no_power:
         status, data = phone.request("POST", "/v1/command", {"action": "sleep"})
