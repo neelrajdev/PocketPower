@@ -71,17 +71,28 @@ jobs:
           unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/gradle-8.10.2/bin" >> "$GITHUB_PATH"
 
-      - name: Unit tests and release build
+      - name: Unit tests and signed release build (debug key)
         working-directory: android
         run: gradle --no-daemon -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" testDebugUnitTest assembleRelease
 
-      - name: Collect APK
+      - name: Collect signed APK
         run: cp android/app/build/outputs/apk/release/app-release.apk PocketPower.apk
+
+      - name: Unsigned release build
+        working-directory: android
+        run: gradle --no-daemon -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" -PppUnsigned=true assembleRelease
+
+      - name: Collect unsigned APK
+        run: |
+          ls -la android/app/build/outputs/apk/release/
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk PocketPower-unsigned.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: android-app
-          path: PocketPower.apk
+          path: |
+            PocketPower.apk
+            PocketPower-unsigned.apk
 
   publish:
     name: Attach files to release

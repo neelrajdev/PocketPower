@@ -34,6 +34,11 @@ func (f *fakePower) record(a string) error {
 func (f *fakePower) Sleep() error    { return f.record(ActionSleep) }
 func (f *fakePower) Shutdown() error { return f.record(ActionShutdown) }
 func (f *fakePower) Restart() error  { return f.record(ActionRestart) }
+func (f *fakePower) Lock() error     { return f.record(ActionLock) }
+func (f *fakePower) Mute() error     { return f.record(ActionMute) }
+func (f *fakePower) Beep() error     { return f.record(ActionFind) }
+
+func (f *fakePower) MediaKey(key string) error { return f.record("media:" + key) }
 
 type fakeClipboard struct {
 	mu   sync.Mutex
@@ -74,17 +79,23 @@ func newEnv(t *testing.T) *testEnv {
 	pair := auth.NewPairing(time.Now(), auth.PairCodeTTL)
 	power := &fakePower{done: make(chan string, 4)}
 	clip := &fakeClipboard{}
+	env := &testEnv{t: t, power: power, clip: clip, st: st, pairing: pair}
 	srv := New(Config{
-		Power:     power,
-		Clipboard: clip,
-		Delay:     time.Millisecond,
+		Power:        power,
+		Clipboard:    clip,
+		Delay:        time.Millisecond,
+		CancelWindow: 40 * time.Millisecond,
+		DownloadDir:  t.TempDir(),
+		UploadDir:    t.TempDir(),
 		Info: func() Info {
-			return Info{Name: "TEST-PC", Version: "1.0.0", Port: 47824, Tailscale: "100.64.0.9", IPs: []string{"192.168.1.9"}}
+			return Info{Name: "TEST-PC", Version: "1.1.0", Port: 47824, Tailscale: "100.64.0.9", IPs: []string{"192.168.1.9"}}
 		},
 	}, st, pair)
+	env.srv = srv
 	hs := httptest.NewServer(srv.Handler())
 	t.Cleanup(hs.Close)
-	return &testEnv{t: t, srv: srv, http: hs, power: power, clip: clip, st: st, pairing: pair}
+	env.http = hs
+	return env
 }
 
 func (e *testEnv) do(method, path, body string, headers map[string]string) (int, map[string]any) {
@@ -244,7 +255,7 @@ func TestCommandRejectsOtherActions(t *testing.T) {
 	e := newEnv(t)
 	code, _ := e.pairing.Current(time.Now())
 	e.pairPhone(code, "Pixel 8")
-	for _, action := range []string{"hibernate", "wake", "lock", "SLEEP NOW", ""} {
+	for _, action := range []string{"hibernate", "wake", "format_disk", "SLEEP NOW", ""} {
 		body := fmt.Sprintf(`{"action":%q}`, action)
 		status, out := e.do("POST", "/v1/command", body, signedHeaders(e.devID, e.key, "POST", "/v1/command", body))
 		if status != http.StatusBadRequest || out["error"] != "bad_action" {
