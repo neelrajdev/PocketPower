@@ -16,6 +16,13 @@ class PairingStore(context: Context) {
             prefs.edit().putString(KEY_TAILSCALE, value.trim()).apply()
         }
 
+    /** The last ping ID the phone already showed as a notification. */
+    var lastPingId: Long
+        get() = prefs.getLong(KEY_LAST_PING, 0L)
+        set(value) {
+            prefs.edit().putLong(KEY_LAST_PING, value).apply()
+        }
+
     fun isPaired(): Boolean = !deviceId.isNullOrEmpty() && !deviceKey.isNullOrEmpty()
 
     fun creds(): Creds? {
@@ -46,5 +53,6 @@ class PairingStore(context: Context) {
         private const val KEY_DEVICE_KEY = "device_key"
         private const val KEY_LAPTOP = "laptop"
         private const val KEY_TAILSCALE = "tailscale"
+        private const val KEY_LAST_PING = "last_ping_id"
     }
 }

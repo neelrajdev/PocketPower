@@ -12,8 +12,8 @@ android {
         applicationId = "com.pocketpower.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     buildTypes {
@@ -26,7 +26,10 @@ android {
             )
             // Signed with the local debug key so the small release APK
             // installs directly on a phone. Use your own key for a store release.
-            signingConfig = signingConfigs.getByName("debug")
+            // Run with -PppUnsigned=true to build an unsigned release APK.
+            if (!project.hasProperty("ppUnsigned")) {
+                signingConfig = signingConfigs.getByName("debug")
+            }
         }
     }
 
