@@ -1,5 +1,7 @@
 package com.pocketpower.app.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -44,13 +46,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pocketpower.app.AppViewModel
 import com.pocketpower.app.Conn
 import com.pocketpower.app.Path
 import com.pocketpower.app.Screen
 import com.pocketpower.app.UiState
 import com.pocketpower.app.data.Protocol
+import com.pocketpower.app.data.RemoteFile
 
 fun pathLabel(path: Path?): String = when (path) {
     Path.WIFI -> "Same Wi-Fi"
@@ -71,6 +76,31 @@ fun connColor(state: UiState): Color = when {
     state.conn == Conn.CONNECTED -> Green
     state.conn == Conn.SEARCHING -> Blue
     else -> LightRed
+}
+
+fun formatDisk(mb: Long): String {
+    if (mb <= 0) return "—"
+    if (mb >= 1024 * 1024) return String.format(java.util.Locale.ROOT, "%.1f TB", mb / (1024.0 * 1024.0))
+    if (mb >= 1024) return String.format(java.util.Locale.ROOT, "%.1f GB", mb / 1024.0)
+    return "$mb MB"
+}
+
+fun formatSize(bytes: Long): String {
+    if (bytes >= 1024 * 1024) return String.format(java.util.Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0))
+    if (bytes >= 1024) return String.format(java.util.Locale.ROOT, "%.0f KB", bytes / 1024.0)
+    return "$bytes B"
+}
+
+fun formatTimer(seconds: Int): String {
+    val m = seconds / 60
+    val s = seconds % 60
+    return "%d:%02d".format(m, s)
+}
+
+fun actionLabel(action: String?): String = when (action) {
+    Protocol.ACTION_SHUTDOWN -> "Shutting down"
+    Protocol.ACTION_RESTART -> "Restarting"
+    else -> "Action"
 }
 
 @Composable
@@ -116,11 +146,56 @@ private fun fieldColors() = OutlinedTextFieldDefaults.colors(
     unfocusedContainerColor = Surface,
 )
 
+@Composable
+private fun Card(title: String, content: @Composable () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = Surface,
+        border = BorderStroke(1.dp, Stroke),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(title, color = TextDim, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SmallButton(
+    label: String,
+    color: Color,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    height: Int = 48,
+    onClick: () -> Unit,
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(14.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = color.copy(alpha = 0.15f),
+            contentColor = color,
+            disabledContainerColor = SurfaceHigh,
+            disabledContentColor = TextDim.copy(alpha = 0.45f),
+        ),
+        border = BorderStroke(1.dp, if (enabled) color.copy(alpha = 0.35f) else Stroke),
+        contentPadding = PaddingValues(4.dp),
+        modifier = modifier.height(height.dp),
+    ) {
+        Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 2)
+    }
+}
+
 // ------------------------------------------------------------------- HOME
 
 @Composable
-fun HomeScreen(state: UiState, vm: com.pocketpower.app.AppViewModel) {
+fun HomeScreen(state: UiState, vm: AppViewModel) {
     var confirm by remember { mutableStateOf<String?>(null) }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.upload(uri)
+    }
 
     confirm?.let { pending ->
         val restart = pending == Protocol.ACTION_RESTART
@@ -132,8 +207,8 @@ fun HomeScreen(state: UiState, vm: com.pocketpower.app.AppViewModel) {
             title = { Text(if (restart) "Restart the laptop?" else "Shut down the laptop?", fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    if (restart) "The laptop will reboot now. Save your work first."
-                    else "The laptop will turn off now. Save your work first."
+                    if (restart) "The laptop will reboot after a 10 second cancel window. Save your work first."
+                    else "The laptop will turn off after a 10 second cancel window. Save your work first."
                 )
             },
             confirmButton = {
@@ -173,7 +248,42 @@ fun HomeScreen(state: UiState, vm: com.pocketpower.app.AppViewModel) {
             Pill(connLabel(state), connColor(state))
         }
 
-        // Big power card.
+        // Waiting shutdown/restart: big Cancel button and countdown.
+        if (state.pendingAction != null) {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = Amber.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, Amber.copy(alpha = 0.55f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "${actionLabel(state.pendingAction)} in ${state.pendingSeconds} s",
+                        color = Amber, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        "Tap Cancel to stop it. The laptop stays on.",
+                        color = TextMain, fontSize = 13.sp,
+                    )
+                    Button(
+                        onClick = { vm.sendCommand(Protocol.ACTION_CANCEL) },
+                        enabled = state.busy == null,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Amber,
+                            contentColor = Color(0xFF241300),
+                            disabledContainerColor = SurfaceHigh,
+                            disabledContentColor = TextDim,
+                        ),
+                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                    ) {
+                        Text("Cancel", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        // Power card.
         Surface(
             shape = RoundedCornerShape(28.dp),
             color = Surface,
@@ -233,13 +343,49 @@ fun HomeScreen(state: UiState, vm: com.pocketpower.app.AppViewModel) {
                         onClick = { confirm = Protocol.ACTION_SHUTDOWN },
                     )
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    SmallButton(
+                        label = "Lock",
+                        color = Green,
+                        enabled = ready,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.sendCommand(Protocol.ACTION_LOCK) },
+                    )
+                    SmallButton(
+                        label = "Lock + Mute",
+                        color = Green,
+                        enabled = ready,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.sendCommand(Protocol.ACTION_LOCK_MUTE) },
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    SmallButton(
+                        label = "Find my laptop",
+                        color = Amber,
+                        enabled = ready,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.sendCommand(Protocol.ACTION_FIND) },
+                    )
+                    SmallButton(
+                        label = "Mute",
+                        color = TextMain,
+                        enabled = ready,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.sendCommand(Protocol.ACTION_MUTE) },
+                    )
+                }
 
                 if (state.busy != null) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(16.dp), color = Green, strokeWidth = 2.dp)
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            if (state.busy == "clipboard") "Sending text…" else "Sending command…",
+                            when (state.busy) {
+                                "clipboard" -> "Sending text…"
+                                "upload", "download" -> state.transfer ?: "Transferring file…"
+                                else -> "Sending command…"
+                            },
                             color = TextDim, fontSize = 13.sp,
                         )
                     }
@@ -253,63 +399,206 @@ fun HomeScreen(state: UiState, vm: com.pocketpower.app.AppViewModel) {
         if (state.error != null) Banner(state.error, LightRed)
         if (state.notice != null) Banner(state.notice, Green)
 
-        // Small "daily use" section.
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = Surface,
-            border = BorderStroke(1.dp, Stroke),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("DAILY USE", color = TextDim, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(8.dp).clip(CircleShape).background(connColor(state)))
-                    Spacer(Modifier.width(8.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("Laptop status", color = TextMain, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text(
-                            when {
-                                connected && state.paused -> "Paused. Resume it from the laptop tray."
-                                connected -> "Online over ${pathLabel(state.path)}"
-                                state.conn == Conn.SEARCHING -> "Searching for the laptop…"
-                                else -> "Offline"
-                            },
-                            color = TextDim, fontSize = 13.sp,
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(2.dp))
-
-                Text("Send clipboard text to laptop", color = TextMain, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                OutlinedTextField(
-                    value = state.clipboardInput,
-                    onValueChange = vm::setClipboardInput,
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text("Type or paste text here", color = TextDim.copy(alpha = 0.6f)) },
-                    textStyle = androidx.compose.ui.text.TextStyle(color = TextMain, fontSize = 14.sp),
-                    colors = fieldColors(),
-                    minLines = 2,
-                    maxLines = 4,
-                    shape = RoundedCornerShape(14.dp),
+        // Media keys.
+        Card("MEDIA KEYS") {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                SmallButton(
+                    label = "Play / Pause",
+                    color = Blue,
+                    enabled = ready,
+                    modifier = Modifier.weight(1.3f),
+                    onClick = { vm.sendCommand(Protocol.ACTION_PLAY_PAUSE) },
                 )
-                Button(
-                    onClick = vm::sendClipboard,
-                    enabled = connected && !state.paused && state.busy == null && state.clipboardInput.isNotBlank(),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Green.copy(alpha = 0.16f),
-                        contentColor = Green,
-                        disabledContainerColor = SurfaceHigh,
-                        disabledContentColor = TextDim.copy(alpha = 0.5f),
-                    ),
-                    border = BorderStroke(1.dp, Green.copy(alpha = 0.35f)),
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                ) {
-                    Text("Copy to laptop clipboard", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                SmallButton(
+                    label = "Next",
+                    color = Blue,
+                    enabled = ready,
+                    modifier = Modifier.weight(1f),
+                    onClick = { vm.sendCommand(Protocol.ACTION_NEXT) },
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                SmallButton(
+                    label = "Vol −",
+                    color = TextMain,
+                    enabled = ready,
+                    modifier = Modifier.weight(1f),
+                    onClick = { vm.sendCommand(Protocol.ACTION_VOLUME_DOWN) },
+                )
+                SmallButton(
+                    label = "Vol +",
+                    color = TextMain,
+                    enabled = ready,
+                    modifier = Modifier.weight(1f),
+                    onClick = { vm.sendCommand(Protocol.ACTION_VOLUME_UP) },
+                )
+            }
+        }
+
+        // Sleep timer.
+        Card("SLEEP TIMER") {
+            if (state.sleepTimerMinutes > 0) {
+                Text(
+                    "Sleep in ${formatTimer(state.sleepTimerSeconds)}",
+                    color = Blue, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                for (m in intArrayOf(15, 30, 60)) {
+                    SmallButton(
+                        label = "$m min",
+                        color = Blue,
+                        enabled = ready,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.sleepIn(m) },
+                    )
                 }
             }
+            if (state.sleepTimerMinutes > 0) {
+                SmallButton(
+                    label = "Cancel sleep timer",
+                    color = LightRed,
+                    enabled = connected && state.busy == null,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { vm.cancelSleepTimer() },
+                )
+            }
+        }
+
+        // Laptop numbers.
+        Card("LAPTOP STATUS") {
+            val st = state.stats
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(8.dp).clip(CircleShape).background(connColor(state)))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    when {
+                        connected && state.paused -> "Paused. Resume it from the laptop tray."
+                        connected -> "Online over ${pathLabel(state.path)}"
+                        state.conn == Conn.SEARCHING -> "Searching for the laptop…"
+                        else -> "Offline"
+                    },
+                    color = TextMain, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                )
+            }
+            if (connected && st != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    StatTile(
+                        title = "Battery",
+                        value = if (st.batteryPresent && st.batteryPercent >= 0) "${st.batteryPercent}%" else "No battery",
+                        sub = if (st.batteryPresent && st.batteryPercent >= 0) (if (st.charging) "Charging" else "On battery") else "Desktop",
+                        color = when {
+                            !st.batteryPresent -> TextDim
+                            st.charging -> Green
+                            st.batteryPercent <= 20 -> LightRed
+                            else -> Green
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    StatTile(
+                        title = "CPU load",
+                        value = "${st.cpuPercent}%",
+                        sub = "since last check",
+                        color = if (st.cpuPercent >= 85) LightRed else Blue,
+                        modifier = Modifier.weight(1f),
+                    )
+                    StatTile(
+                        title = "Disk free",
+                        value = formatDisk(st.diskFreeMb),
+                        sub = if (st.diskTotalMb > 0) "of ${formatDisk(st.diskTotalMb)}" else "",
+                        color = if (st.diskFreeMb in 1..(2048)) Amber else Green,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Text(
+                    "Numbers refresh while the app is open (about every 4 seconds).",
+                    color = TextDim, fontSize = 11.sp,
+                )
+            } else if (connected) {
+                Text("Waiting for the laptop numbers…", color = TextDim, fontSize = 12.sp)
+            }
+        }
+
+        // Custom buttons.
+        if (state.commands.isNotEmpty()) {
+            Card("CUSTOM BUTTONS (from the laptop tray)") {
+                for (cmd in state.commands) {
+                    SmallButton(
+                        label = cmd.name,
+                        color = Green,
+                        enabled = ready,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { vm.runCustom(cmd) },
+                    )
+                }
+                Text("Commands run hidden on the laptop.", color = TextDim, fontSize = 11.sp)
+            }
+        }
+
+        // Files.
+        Card("FILES") {
+            SmallButton(
+                label = "Send a file to the laptop",
+                color = Blue,
+                enabled = ready,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = { filePicker.launch(arrayOf("*/*")) },
+            )
+            Text(
+                "Files go to Downloads\\PocketPower on the laptop, in 128 KB chunks.",
+                color = TextDim, fontSize = 11.sp,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text("Files on the laptop", color = TextMain, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.weight(1f))
+                TextButton(
+                    onClick = { vm.refreshFiles() },
+                    enabled = connected && state.busy == null,
+                ) {
+                    Text(if (state.filesLoaded) "Refresh" else "Show files", color = Colors_BLUE, fontSize = 13.sp)
+                }
+            }
+            if (state.filesLoaded && state.files.isEmpty()) {
+                Text("The shared folder is empty. Put files in the laptop's shared folder from the tray menu.", color = TextDim, fontSize = 12.sp, lineHeight = 17.sp)
+            }
+            for (f in state.files) {
+                FileRow(f, enabled = ready, busy = state.busy != null) { vm.download(f) }
+            }
+        }
+
+        // Daily use: clipboard text.
+        Card("DAILY USE") {
+            Text("Send clipboard text to laptop", color = TextMain, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            OutlinedTextField(
+                value = state.clipboardInput,
+                onValueChange = vm::setClipboardInput,
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text("Type or paste text here", color = TextDim.copy(alpha = 0.6f)) },
+                textStyle = androidx.compose.ui.text.TextStyle(color = TextMain, fontSize = 14.sp),
+                colors = fieldColors(),
+                minLines = 2,
+                maxLines = 4,
+                shape = RoundedCornerShape(14.dp),
+            )
+            Button(
+                onClick = vm::sendClipboard,
+                enabled = connected && !state.paused && state.busy == null && state.clipboardInput.isNotBlank(),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Green.copy(alpha = 0.16f),
+                    contentColor = Green,
+                    disabledContainerColor = SurfaceHigh,
+                    disabledContentColor = TextDim.copy(alpha = 0.5f),
+                ),
+                border = BorderStroke(1.dp, Green.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+            ) {
+                Text("Copy to laptop clipboard", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            }
+            Text(
+                "Tip: share text or a link from any app and pick PocketPower to send it to the laptop clipboard.",
+                color = TextDim, fontSize = 11.sp, lineHeight = 16.sp,
+            )
         }
 
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -318,6 +607,43 @@ fun HomeScreen(state: UiState, vm: com.pocketpower.app.AppViewModel) {
             }
         }
         Spacer(Modifier.height(10.dp))
+    }
+}
+
+private val Colors_BLUE = Blue
+
+@Composable
+private fun StatTile(title: String, value: String, sub: String, color: Color, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(SurfaceHigh)
+            .padding(10.dp),
+    ) {
+        Text(title, color = TextDim, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        Text(value, color = color, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (sub.isNotEmpty()) {
+            Text(sub, color = TextDim, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun FileRow(file: RemoteFile, enabled: Boolean, busy: Boolean, onDownload: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.weight(1f)) {
+            Text(file.name, color = TextMain, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(formatSize(file.size), color = TextDim, fontSize = 11.sp)
+        }
+        Spacer(Modifier.width(8.dp))
+        SmallButton(
+            label = "Download",
+            color = Blue,
+            enabled = enabled && !busy,
+            height = 40,
+            onClick = onDownload,
+        )
     }
 }
 
@@ -358,7 +684,7 @@ private fun PowerButton(
 // ------------------------------------------------------------------- PAIR
 
 @Composable
-fun PairScreen(state: UiState, vm: com.pocketpower.app.AppViewModel) {
+fun PairScreen(state: UiState, vm: AppViewModel) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -465,7 +791,7 @@ fun PairScreen(state: UiState, vm: com.pocketpower.app.AppViewModel) {
 // ------------------------------------------------------------------- ROOT
 
 @Composable
-fun PocketPowerApp(state: UiState, vm: com.pocketpower.app.AppViewModel) {
+fun PocketPowerApp(state: UiState, vm: AppViewModel) {
     Surface(color = Bg, modifier = Modifier.fillMaxSize()) {
         if (state.screen == Screen.PAIR || !state.paired) {
             PairScreen(state, vm)
